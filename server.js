@@ -4,8 +4,19 @@ const fs = require('fs');
 const path = require('path');
 const { Server } = require('socket.io');
 
-const PASSWORD = process.env.CHAT_PASSWORD || 'changeme';
-const MAX = 200; // 最多保留/显示的历史消息条数
+const MAX = 200; // 每个房间最多保留/显示的历史消息条数
+
+// 房间配置：ROOMS=1001:密码A,1002:密码B
+// 没设置 ROOMS 时，自动用 CHAT_PASSWORD 建一个房间号为 1 的房间
+const ROOMS = {};
+String(process.env.ROOMS || '').split(',').forEach(item => {
+  const i = item.indexOf(':');
+  if (i <= 0) return;
+  const room = item.slice(0, i).trim();
+  const secret = item.slice(i + 1).trim();
+  if (room && secret) ROOMS[room] = secret;
+});
+if (Object.keys(ROOMS).length === 0) ROOMS['1'] = process.env.CHAT_PASSWORD || 'changeme';
 
 const app = express();
 const server = http.createServer(app);
@@ -15,60 +26,66 @@ app.use(express.static(path.join(__dirname, 'public')));
 let store;
 async function initStore() {
   if (process.env.MONGODB_URI) {
-    // 云端数据库：服务器重启、重新部署后记录也不会丢
     const { MongoClient } = require('mongodb');
     const client = new MongoClient(process.env.MONGODB_URI);
     await client.connect();
     const col = client.db('chat').collection('messages');
+    await col.createIndex({ room: 1, time: -1 });
     store = {
-      async recent() {
-        const rows = await col.find({}, { projection: { _id: 0 } }).sort({ time: -1 }).limit(MAX).toArray();
+      async recent(room) {
+        const rows = await col.find({ room }, { projection: { _id: 0 } }).sort({ time: -1 }).limit(MAX).toArray();
         return rows.reverse();
       },
       async add(m) { await col.insertOne({ ...m }); }
     };
     console.log('聊天记录保存在 MongoDB');
   } else {
-    // 本地文件：适合在自己电脑上测试
     const file = path.join(__dirname, 'messages.json');
-    let msgs = [];
-    try { msgs = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+    let data = {};
+    try { data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+    if (Array.isArray(data)) data = {};
     store = {
-      async recent() { return msgs; },
+      async recent(room) { return data[room] || []; },
       async add(m) {
-        msgs.push(m);
-        if (msgs.length > MAX) msgs = msgs.slice(-MAX);
-        fs.writeFile(file, JSON.stringify(msgs), () => {});
+        const list = data[m.room] = data[m.room] || [];
+        list.push(m);
+        if (list.length > MAX) data[m.room] = list.slice(-MAX);
+        fs.writeFile(file, JSON.stringify(data), () => {});
       }
     };
     console.log('聊天记录保存在 messages.json');
   }
+  console.log('已配置房间：' + Object.keys(ROOMS).join(', '));
 }
 
-// 连接前检查密码和昵称
+// 连接前检查房间号、密码和昵称
 io.use((socket, next) => {
   const auth = socket.handshake.auth || {};
-  if (auth.password !== PASSWORD) return next(new Error('密码错误'));
+  const room = String(auth.room || '').trim();
+  if (!room || !Object.prototype.hasOwnProperty.call(ROOMS, room)) return next(new Error('房间号不存在'));
+  if (auth.secret !== ROOMS[room]) return next(new Error('密码错误'));
   const name = String(auth.name || '').trim().slice(0, 20);
   if (!name) return next(new Error('请输入昵称'));
   socket.data.name = name;
+  socket.data.room = room;
   next();
 });
 
 io.on('connection', async (socket) => {
-  const name = socket.data.name;
-  try { socket.emit('history', await store.recent()); } catch (e) { console.error(e); }
-  io.emit('system', `${name} 加入了聊天`);
+  const { name, room } = socket.data;
+  socket.join(room);
+  try { socket.emit('history', await store.recent(room)); } catch (e) { console.error(e); }
+  io.to(room).emit('system', `${name} 加入了房间 ${room}`);
 
   socket.on('chat', async (text) => {
     text = String(text || '').trim().slice(0, 500);
     if (!text) return;
-    const m = { name, text, time: Date.now() };
+    const m = { room, name, text, time: Date.now() };
     try { await store.add(m); } catch (e) { console.error('保存失败', e); }
-    io.emit('chat', m);
+    io.to(room).emit('chat', m);
   });
 
-  socket.on('disconnect', () => io.emit('system', `${name} 离开了`));
+  socket.on('disconnect', () => io.to(room).emit('system', `${name} 离开了`));
 });
 
 const PORT = process.env.PORT || 3000;
